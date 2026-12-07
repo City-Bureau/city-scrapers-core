@@ -205,6 +205,27 @@ def test_zero_upcoming_trips_below_min_previous():
     assert previous_outputs(outputs) == {p["_id"]: p for p in UPCOMING[:1] + PAST[1:]}
 
 
+CARRIED = [{**u, "status": CANCELLED} for u in UPCOMING]
+
+
+@freeze_time(NOW)
+@pytest.mark.parametrize(
+    "previous_feed,scraped",
+    [
+        # 1 live upcoming meeting, scraped; 3 already cancelled
+        (UPCOMING[:1] + CARRIED[1:] + PAST, [meeting("u1", datetime(2026, 10, 15))]),
+        # Only already-cancelled upcoming meetings; only past ones scraped
+        (CARRIED + PAST, [meeting("p1", datetime(2026, 9, 17, 17, 30))]),
+    ],
+)
+def test_already_cancelled_previous_meetings_are_not_counted(previous_feed, scraped):
+    outputs, pipeline, errors = run_pipeline(previous_feed, scraped)
+    assert not pipeline.guard_tripped
+    assert errors == []
+    carried = {p["_id"]: p for p in previous_feed if p in CARRIED}
+    assert previous_outputs(outputs) == carried
+
+
 @freeze_time(NOW)
 def test_zero_upcoming_with_no_previous_upcoming_does_not_trip():
     scraped = [meeting("p1", datetime(2026, 9, 17, 17, 30))]
@@ -530,7 +551,8 @@ def test_incident_replay_keeps_meetings_tentative():
     previous_feed, outputs, pipeline, errors = replay_incident()
     assert pipeline.guard_tripped
     assert len(errors) == 1
-    assert "previous_upcoming=3" in str(errors[0].value)
+    # Oct 15 was already cancelled in the previous feed, so 2 of 3 count
+    assert "previous_upcoming=2" in str(errors[0].value)
     # The whole previous feed is re-published as it was
     assert outputs == previous_feed
     statuses = {o["start_time"][:10]: o["status"] for o in outputs}

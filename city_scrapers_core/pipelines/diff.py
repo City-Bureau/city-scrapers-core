@@ -78,6 +78,9 @@ class DiffPipeline:
       times that many upcoming meetings were scraped,
     * the check itself raised an exception (fail safe).
 
+    Previous upcoming meetings already marked cancelled don't count: they are mostly
+    earlier runs' re-emits of meetings that had already disappeared.
+
     A meeting counts as scraped once it has passed every item pipeline. When the guard
     trips, previous items that weren't scraped this run are re-emitted unchanged (same
     ``_id``, ``status`` and ``updated_at``, past meetings included), an error is
@@ -266,7 +269,11 @@ class DiffPipeline:
             return
         now_str = _now_str()
         previous = spider._previous_results
-        previous_upcoming = sum(1 for item in previous if _is_upcoming(item, now_str))
+        previous_upcoming = sum(
+            1
+            for item in previous
+            if _is_upcoming(item, now_str) and item.get("status") != CANCELLED
+        )
         scraped = self.scraped_count
         scraped_upcoming = self.scraped_upcoming_count
 
