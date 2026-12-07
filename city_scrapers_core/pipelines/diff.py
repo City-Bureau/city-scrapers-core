@@ -31,21 +31,8 @@ class DiffGuardTripped(Exception):
 
 
 def _now_str() -> str:
-    # The same "now" and string comparison process_item uses to decide whether a
-    # previous item is in the past
+    # Same past/upcoming cutoff as process_item
     return datetime.now().isoformat()[:19]
-
-
-def _is_current_item(item) -> bool:
-    # Items yielded by the spider are Meeting objects or dicts without "_id". Previous
-    # results re-injected on idle are OCD dicts with "_id".
-    return isinstance(item, Meeting) or (isinstance(item, dict) and "_id" not in item)
-
-
-def _previous_scraper_id(item: Mapping) -> str:
-    extras_dict = item.get("extras") or item.get("extra") or {}
-    scraper_id = extras_dict.get("cityscrapers/id")
-    return scraper_id or extras_dict.get("cityscrapers.org/id") or ""
 
 
 def _start_str(item: Mapping) -> str:
@@ -63,9 +50,7 @@ def _is_upcoming(item: Mapping, now_str: str) -> bool:
 
 
 def _process_previous_item(scraper, item: Mapping, spider: Spider):
-    """Send a previous item through the scraper's spider output handling, which runs
-    it through the item pipelines and sends ``item_scraped``. Newer Scrapy releases
-    dropped the request and spider arguments of this private method."""
+    # Newer Scrapy dropped the request and spider args of this private method
     params = inspect.signature(scraper._process_spidermw_output).parameters
     if "spider" in params:
         scraper._process_spidermw_output(item, None, Response(""), spider)
@@ -102,9 +87,11 @@ class DiffPipeline:
     works as before.
 
     The guard is sticky: a tripped run re-publishes the previous feed, which becomes
-    the next run's baseline, so a genuine mass removal keeps tripping until someone
-    sets ``CITY_SCRAPERS_DIFF_GUARD_ENABLED = False`` (for example in the spider's
-    ``custom_settings``) or tunes the thresholds.
+    the next run's baseline, so a genuine mass removal keeps tripping until enough of
+    the held meetings have passed, or someone sets
+    ``CITY_SCRAPERS_DIFF_GUARD_ENABLED = False`` (for example in the spider's
+    ``custom_settings``) or tunes the thresholds. Meetings the source still lists as
+    cancelled are scraped as cancelled, so only removed meetings are held.
 
     The previous feed is only injected on a quiet idle pass: the engine is idle and no
     request was scheduled and no item processed since the previous ``spider_idle``
@@ -201,7 +188,7 @@ class DiffPipeline:
         """
         # Merge uid if this is a current item
         id_key = "_id"
-        if _is_current_item(item):
+        if isinstance(item, Meeting) or (isinstance(item, dict) and id_key not in item):
             if item["id"] in spider._scraped_ids:
                 raise DropItem("Item has already been scraped")
             spider._scraped_ids.add(item["id"])
@@ -213,11 +200,15 @@ class DiffPipeline:
                     item[id_key] = spider._previous_map[item["id"]]
             return item
         if self.output_format == "ocd":
-            scraper_id = _previous_scraper_id(item)
+            extras_dict = item.get("extras") or item.get("extra") or {}
+            scraper_id = (
+                extras_dict.get("cityscrapers/id")
+                or extras_dict.get("cityscrapers.org/id")
+                or ""
+            )
 
         if self.guard_tripped:
-            # Keep previous items that weren't scraped this run as they were, past or
-            # upcoming, instead of dropping or cancelling them
+            # Keep unscraped previous items as they were, past ones included
             if scraper_id in spider._scraped_ids:
                 raise DropItem("Previous item is in scraped results")
             spider._scraped_ids.add(scraper_id)
