@@ -18,11 +18,33 @@ from city_scrapers_core.constants import CANCELLED, TENTATIVE
 from city_scrapers_core.extensions.status import FAILING, RUNNING, StatusExtension
 from city_scrapers_core.items import Meeting
 from city_scrapers_core.pipelines import DiffPipeline
-from city_scrapers_core.pipelines.diff import DiffGuardTripped
+from city_scrapers_core.pipelines.diff import DiffGuardTripped, _SpiderErrorCounter
 
 NOW = "2026-10-14 14:51:00"
 SPIDER_NAME = "test_spider"
 FILES = Path(__file__).parent / "files"
+
+
+@pytest.fixture(autouse=True)
+def remove_error_counters():
+    """Pipelines remove their log handler on spider_closed, which most tests don't
+    send"""
+    yield
+    for handler in list(logging.root.handlers):
+        if isinstance(handler, _SpiderErrorCounter):
+            logging.root.removeHandler(handler)
+
+
+def log_spider_error(pipeline):
+    pipeline.crawler.spider.logger.error("Error downloading <GET https://example.com>")
+
+
+def log_spider_critical(pipeline):
+    pipeline.crawler.spider.logger.critical("Unhandled error")
+
+
+def raise_spider_exception(pipeline):
+    pipeline.crawler.stats.set_value("spider_exceptions/NationalCityError", 1)
 
 
 class InMemoryDiffPipeline(DiffPipeline):
@@ -309,12 +331,7 @@ def test_held_past_only_feed_stays_quiet_on_later_runs():
 
 @freeze_time(NOW)
 @pytest.mark.parametrize(
-    "error_stats",
-    [
-        {"log_count/ERROR": 1},
-        {"log_count/CRITICAL": 1},
-        {"spider_exceptions/NationalCityError": 1},
-    ],
+    "log_error", [log_spider_error, log_spider_critical, raise_spider_exception]
 )
 @pytest.mark.parametrize(
     "previous_feed,scraped",
@@ -325,13 +342,12 @@ def test_held_past_only_feed_stays_quiet_on_later_runs():
     ids=["zero_meetings", "sharp_drop"],
 )
 def test_run_that_already_logged_an_error_holds_quietly(
-    previous_feed, scraped, error_stats
+    previous_feed, scraped, log_error
 ):
     pipeline, outputs, errors = make_pipeline(previous_feed)
     for item in scraped:
         process(pipeline, item, pipeline.crawler.spider, outputs)
-    for key, value in error_stats.items():
-        pipeline.crawler.stats.set_value(key, value)
+    log_error(pipeline)
     idle_until_injected(pipeline)
     assert pipeline.guard_tripped
     assert errors == []
@@ -348,9 +364,31 @@ def test_run_that_already_logged_an_error_holds_quietly(
 @freeze_time(NOW)
 def test_warnings_logged_before_the_check_do_not_count_as_errors():
     pipeline, _, errors = make_pipeline(UPCOMING)
-    pipeline.crawler.stats.set_value("log_count/WARNING", 3)
+    pipeline.crawler.spider.logger.warning("Retrying request")
     idle_until_injected(pipeline)
     assert len(errors) == 1
+
+
+@freeze_time(NOW)
+def test_errors_from_other_spiders_do_not_count():
+    """Scrapy's log_count stats count every crawler's records in the process, so
+    under `scrapy runall` another spider's error would hide this spider's report.
+    Only records tagged with this spider count."""
+    pipeline, _, errors = make_pipeline(UPCOMING)
+    Spider(name="other_spider").logger.error("Error downloading another page")
+    logging.getLogger("scrapy.core.engine").error("Error with no spider tagged")
+    pipeline.crawler.stats.inc_value("log_count/ERROR", 2)
+    idle_until_injected(pipeline)
+    assert len(errors) == 1
+    assert "diff_guard/held_after_error" not in guard_stats(pipeline)
+
+
+@freeze_time(NOW)
+def test_error_counter_is_removed_when_the_spider_closes():
+    pipeline, _, _ = make_pipeline(UPCOMING)
+    assert pipeline.error_counter in logging.root.handlers
+    pipeline.crawler.signals.send_catch_log(signal=signals.spider_closed)
+    assert pipeline.error_counter not in logging.root.handlers
 
 
 @freeze_time(NOW)
@@ -360,7 +398,7 @@ def test_errors_logged_while_the_feed_is_held_are_not_counted():
     pipeline, _, errors = make_pipeline(UPCOMING)
 
     def log_error_on_trip(failure):
-        pipeline.crawler.stats.inc_value("log_count/ERROR")
+        log_spider_error(pipeline)
 
     pipeline.crawler.signals.connect(
         log_error_on_trip, signal=signals.spider_error, weak=False
@@ -586,7 +624,7 @@ def test_guard_check_failure_fails_safe(
     monkeypatch.setattr(InMemoryDiffPipeline, "check_guard", broken_check)
     pipeline, outputs, errors = make_pipeline(previous_feed)
     if logged_error:
-        pipeline.crawler.stats.set_value("log_count/ERROR", 1)
+        log_spider_error(pipeline)
     scraped = [meeting("u1", datetime(2026, 10, 15, 17, 30))]
     with caplog.at_level(logging.DEBUG, logger=GUARD_LOGGER):
         for item in scraped:
@@ -601,7 +639,12 @@ def test_guard_check_failure_fails_safe(
     )
     # The bug's traceback goes with the one report
     assert isinstance(errors[0].value.__cause__, RuntimeError)
-    assert [r for r in caplog.records if r.levelno >= logging.ERROR] == []
+    # The guard itself logs no error, only the one report
+    assert [
+        r
+        for r in caplog.records
+        if r.name == GUARD_LOGGER and r.levelno >= logging.ERROR
+    ] == []
     assert previous_outputs(outputs) == {
         p["_id"]: p for p in previous_feed if p["_id"] != "ocd-event/u1"
     }
@@ -725,18 +768,18 @@ def test_tripped_guard_marks_status_failing():
 
 @freeze_time(NOW)
 @pytest.mark.parametrize(
-    "previous_feed,error_stats",
-    [(PAST, {}), (UPCOMING, {"log_count/ERROR": 1})],
+    "previous_feed,log_error",
+    [(PAST, None), (UPCOMING, log_spider_error)],
     ids=["nothing_upcoming", "already_logged_error"],
 )
-def test_quiet_hold_still_marks_status_failing(previous_feed, error_stats):
+def test_quiet_hold_still_marks_status_failing(previous_feed, log_error):
     crawler = FakeCrawler(previous_feed)
     status_ext = RecordingStatusExtension.from_crawler(crawler)
     pipeline = InMemoryDiffPipeline.from_crawler(crawler)
     outputs = []
     crawler.engine.scraper = FakeScraper(pipeline, outputs)
-    for key, value in error_stats.items():
-        crawler.stats.set_value(key, value)
+    if log_error:
+        log_error(pipeline)
     idle_until_injected(pipeline)
     assert pipeline.guard_tripped
     assert crawler.stats.get_value("diff_guard/reported") is None

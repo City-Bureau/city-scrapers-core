@@ -33,6 +33,22 @@ REASON_ZERO_UPCOMING = "scraped zero upcoming meetings"
 REASON_CHECK_FAILED = "the guard check raised an exception"
 
 
+class _SpiderErrorCounter(logging.Handler):
+    """Counts ERROR and CRITICAL records logged for one spider. Scrapy's log_count
+    stats count every record in the process, so a crawl run alongside others (as
+    `scrapy runall` does) would see their errors as its own. Scrapy's own logs and
+    spider.logger tag records with their spider, which is what this checks."""
+
+    def __init__(self, spider: Optional[Spider]):
+        super().__init__(level=logging.ERROR)
+        self.spider = spider
+        self.count = 0
+
+    def emit(self, record: logging.LogRecord):
+        if self.spider is not None and getattr(record, "spider", None) is self.spider:
+            self.count += 1
+
+
 class DiffGuardTripped(Exception):
     """Sent through the ``spider_error`` signal when the diff guard keeps the previous
     feed instead of marking its upcoming meetings cancelled."""
@@ -153,6 +169,7 @@ class DiffPipeline:
         )
         self.guard_tripped = False
         self.errors_before_guard = False
+        self.error_counter = _SpiderErrorCounter(getattr(crawler, "spider", None))
         self.scraped_count = 0
         self.scraped_upcoming_count = 0
         self.activity_count = 0
@@ -193,7 +210,14 @@ class DiffPipeline:
             crawler.signals.connect(pipeline.record_activity, signal=signal)
         crawler.signals.connect(pipeline.record_scraped, signal=signals.item_scraped)
         crawler.signals.connect(pipeline.spider_idle, signal=signals.spider_idle)
+        logging.root.addHandler(pipeline.error_counter)
+        crawler.signals.connect(
+            pipeline.remove_error_counter, signal=signals.spider_closed
+        )
         return pipeline
+
+    def remove_error_counter(self):
+        logging.root.removeHandler(self.error_counter)
 
     def record_activity(self):
         """Counts scheduled requests and processed items, so spider_idle can tell
@@ -295,13 +319,12 @@ class DiffPipeline:
         raise DontCloseSpider
 
     def crawl_logged_errors(self) -> bool:
-        """True if the crawl so far logged an error or raised a spider exception.
-        Scrapy counts both in its stats, and error reporting already saw them."""
+        """True if this spider's crawl so far logged an error or raised a spider
+        exception. Error reporting already saw those."""
         try:
             stats = self.crawler.stats.get_stats()
             return bool(
-                stats.get("log_count/ERROR")
-                or stats.get("log_count/CRITICAL")
+                self.error_counter.count
                 or any(
                     key.startswith("spider_exceptions/") and value
                     for key, value in stats.items()
