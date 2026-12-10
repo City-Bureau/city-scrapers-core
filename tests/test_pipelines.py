@@ -188,10 +188,13 @@ def test_validation_throws_error():
     pipeline.validation_report(spider_mock)
 
 
-def _make_status_extension(item_count=0, has_error=False):
+def _make_status_extension(item_count=0, has_error=False, stats=None):
     """Create a StatusExtension with a mocked crawler."""
     crawler = MagicMock()
-    crawler.stats.get_value.return_value = item_count
+    values = {"item_scraped_count": item_count, **(stats or {})}
+    crawler.stats.get_value.side_effect = lambda key, default=None: values.get(
+        key, default
+    )
     crawler.spider.name = "test_spider"
     crawler.spider.timezone = "America/Chicago"
 
@@ -219,6 +222,17 @@ def test_status_running_when_items_scraped():
     svg = ext.update_status_svg.call_args[0][1]
     assert RUNNING in svg
     assert FAILING not in svg
+
+
+def test_status_failing_when_diff_guard_held_feed():
+    # The held previous feed counts as scraped items
+    ext = _make_status_extension(item_count=5, stats={"diff_guard/tripped": 1})
+    ext.spider_closed()
+
+    ext.update_status_svg.assert_called_once()
+    svg = ext.update_status_svg.call_args[0][1]
+    assert FAILING in svg
+    assert RUNNING not in svg
 
 
 def test_status_failing_on_error_overrides_items():

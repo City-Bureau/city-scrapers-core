@@ -51,12 +51,15 @@ class StatusExtension:
 
     def spider_closed(self):
         """Updates the status SVG with a running status unless the spider has
-        encountered an error or scraped zero items, in which case it marks as failing.
+        encountered an error, scraped zero items or had its previous feed held by the
+        diff guard, in which case it marks as failing. The diff guard's re-emitted
+        items count as scraped, so a held run can't rely on the item count alone.
         """
         if self.has_error:
             return
         item_count = self.crawler.stats.get_value("item_scraped_count", 0)
-        status = FAILING if item_count == 0 else RUNNING
+        held = self.crawler.stats.get_value("diff_guard/tripped")
+        status = FAILING if item_count == 0 or held else RUNNING
         svg = self.create_status_svg(self.crawler.spider, status)
         self.update_status_svg(self.crawler.spider, svg)
 
