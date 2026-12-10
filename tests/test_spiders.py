@@ -1,9 +1,11 @@
 from datetime import datetime, timedelta
 
 import pytest
+from scrapy.utils.test import get_crawler
 
 from city_scrapers_core.constants import CANCELLED, PASSED, TENTATIVE
 from city_scrapers_core.spiders import CityScrapersSpider, LegistarSpider
+from city_scrapers_core.spiders.legistar import BROWSER_USER_AGENT
 
 
 @pytest.fixture
@@ -108,6 +110,28 @@ def test_legistar_spider_links():
         {"href": "https://example.com", "title": "Agenda"},
         {"href": "https://example.org", "title": "Fixture"},
     ]
+
+
+def test_legistar_spider_browser_user_agent():
+    class RobotsLegistarSpider(LegistarSpider):
+        name = "robots"
+        custom_settings = {"ROBOTSTXT_OBEY": False}
+
+    class OwnAgentLegistarSpider(LegistarSpider):
+        name = "own_agent"
+        custom_settings = {"USER_AGENT": "Own Agent"}
+
+    class PlainSpider(CityScrapersSpider):
+        name = "plain"
+
+    def agent(spidercls):
+        crawler = get_crawler(spidercls, {"USER_AGENT": "City Scrapers"})
+        return crawler.settings["USER_AGENT"]
+
+    assert agent(RobotsLegistarSpider) == BROWSER_USER_AGENT
+    assert get_crawler(RobotsLegistarSpider).settings["ROBOTSTXT_OBEY"] is False
+    assert agent(OwnAgentLegistarSpider) == "Own Agent"
+    assert agent(PlainSpider) == "City Scrapers"
 
 
 def test_legistar_start():

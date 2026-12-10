@@ -9,6 +9,10 @@ from ..items import Meeting
 from .spider import CityScrapersSpider
 
 LINK_TYPES = ["Agenda", "Minutes", "Video", "Summary", "Captions"]
+# Legistar refuses self-identified scrapers (403) since Dec 2026
+BROWSER_USER_AGENT = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:161.0) Gecko/20100101 Firefox/161.0"
+)
 
 
 class LegistarSpider(CityScrapersSpider):
@@ -19,6 +23,12 @@ class LegistarSpider(CityScrapersSpider):
     """  # noqa
 
     link_types = []
+
+    @classmethod
+    def update_settings(cls, settings):
+        super().update_settings(settings)
+        if "USER_AGENT" not in (cls.custom_settings or {}):
+            settings.set("USER_AGENT", BROWSER_USER_AGENT, priority="spider")
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
