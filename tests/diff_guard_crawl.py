@@ -1,14 +1,16 @@
 """Runs one real Scrapy crawl for tests/test_diff_guard_crawl.py, in a subprocess
 because the Twisted reactor can't be restarted.
 
-usage: python tests/diff_guard_crawl.py <guard: on|off> <fallback: none|before|after>
-                                        <output.json>
+usage: python tests/diff_guard_crawl.py <guard: on|off>
+           <fallback: none|before|after|403|raise> <output.json> [<previous status>]
 
 The spider's first page has no meetings. With a fallback, a spider_idle receiver
 schedules a second page with the meetings on the first idle pass, either connected
 before the diff pipeline ("before") or after it ("after"). The previous feed holds
 the same meetings, so a correct run publishes them with their previous _id and
-cancels nothing.
+cancels nothing. "403" answers the first page with HTTP 403 and "raise" makes its
+callback raise; neither schedules a second page. The previous feed's meetings have
+the given status (tentative by default).
 """
 
 import json
@@ -26,6 +28,7 @@ from city_scrapers_core.pipelines import DiffPipeline
 from city_scrapers_core.spiders import CityScrapersSpider
 
 GUARD, FALLBACK, OUTPUT = sys.argv[1:4]
+PREVIOUS_STATUS = sys.argv[4] if len(sys.argv) > 4 else TENTATIVE
 NOW = datetime.now().replace(second=0, microsecond=0)
 DAYS = [-30, 10, 40, 70]
 SPIDER_NAME = "diff_guard_test"
@@ -77,6 +80,8 @@ class Spider(CityScrapersSpider):
             )
 
     def parse(self, response):
+        if FALLBACK == "raise":
+            raise ValueError("source changed")
         return []
 
     def parse_fallback(self, response):
@@ -94,7 +99,7 @@ def previous_feed():
                 "_type": "event",
                 "_id": f"ocd-event/previous-{i}",
                 "updated_at": "2026-01-01T00:00:00-08:00",
-                "status": TENTATIVE,
+                "status": PREVIOUS_STATUS,
                 "start_time": item["start"].isoformat() + "-08:00",
                 "extras": {"cityscrapers/id": item["id"]},
             }
@@ -112,7 +117,10 @@ class InMemoryDiffPipeline(DiffPipeline):
 
 class Canned:
     def process_request(self, request, spider=None):
-        return HtmlResponse(request.url, body=b"<html></html>", request=request)
+        status = 403 if FALLBACK == "403" else 200
+        return HtmlResponse(
+            request.url, status=status, body=b"<html></html>", request=request
+        )
 
 
 if __name__ == "__main__":
@@ -152,6 +160,12 @@ if __name__ == "__main__":
                 "previous": PREVIOUS,
                 "elapsed": time.monotonic() - started,
                 "finish_reason": crawler.stats.get_value("finish_reason"),
+                "stats": {
+                    key: value
+                    for key, value in crawler.stats.get_stats().items()
+                    if key.startswith(("diff_guard/", "log_count/", "spider_exc"))
+                    or key == "httperror/response_ignored_count"
+                },
             },
             f,
         )

@@ -24,6 +24,30 @@ DEFAULT_GUARD_ENABLED = True
 DEFAULT_GUARD_MIN_RATIO = 0.5
 DEFAULT_GUARD_MIN_PREVIOUS = 3
 
+REASON_ZERO_MEETINGS = "scraped zero meetings"
+REASON_ZERO_MEETINGS_CANCELLED = (
+    "scraped zero meetings; upcoming meetings in the previous feed are already "
+    "marked cancelled"
+)
+REASON_ZERO_UPCOMING = "scraped zero upcoming meetings"
+REASON_CHECK_FAILED = "the guard check raised an exception"
+
+
+class _SpiderErrorCounter(logging.Handler):
+    """Counts ERROR and CRITICAL records logged for one spider. Scrapy's log_count
+    stats count every record in the process, so a crawl run alongside others (as
+    `scrapy runall` does) would see their errors as its own. Scrapy's own logs and
+    spider.logger tag records with their spider, which is what this checks."""
+
+    def __init__(self, spider: Optional[Spider]):
+        super().__init__(level=logging.ERROR)
+        self.spider = spider
+        self.count = 0
+
+    def emit(self, record: logging.LogRecord):
+        if self.spider is not None and getattr(record, "spider", None) is self.spider:
+            self.count += 1
+
 
 class DiffGuardTripped(Exception):
     """Sent through the ``spider_error`` signal when the diff guard keeps the previous
@@ -78,23 +102,43 @@ class DiffPipeline:
       times that many upcoming meetings were scraped,
     * the check itself raised an exception (fail safe).
 
-    Previous upcoming meetings already marked cancelled don't count: they are mostly
-    earlier runs' re-emits of meetings that had already disappeared.
+    Previous upcoming meetings already marked cancelled don't count towards the last
+    two rules: they are mostly earlier runs' re-emits of meetings that had already
+    disappeared.
 
     A meeting counts as scraped once it has passed every item pipeline. When the guard
     trips, previous items that weren't scraped this run are re-emitted unchanged (same
-    ``_id``, ``status`` and ``updated_at``, past meetings included), an error is
-    logged, the ``diff_guard/tripped`` stat is set and the ``spider_error`` signal is
-    sent, so :class:`StatusExtension` shows the spider as failing and error reporting
-    extensions such as scrapy-sentry-errors report it. When it doesn't trip, the diff
-    works as before.
+    ``_id``, ``status`` and ``updated_at``, past meetings included), a warning with the
+    counts is logged and the ``diff_guard/tripped`` stat is set, so
+    :class:`StatusExtension` shows the spider as failing. The counts and the reason are
+    also in the ``diff_guard/*`` stats.
+
+    The guard then sends the ``spider_error`` signal with a :class:`DiffGuardTripped`
+    failure, so error reporting extensions such as scrapy-sentry-errors report it once,
+    unless one of these holds:
+
+    * the previous feed had no upcoming meetings at all, cancelled or not, so nothing
+      could have been wrongly cancelled (``diff_guard/held_without_upcoming`` stat),
+    * the crawl had already logged an error or raised a spider exception before the
+      check, so the failure was already reported (``diff_guard/held_after_error``
+      stat).
+
+    A previous feed whose upcoming meetings are all marked cancelled is still
+    reported, with its own reason: that is usually an outage that began before the
+    guard existed, when the diff cancelled those meetings. A failure of the check
+    itself is always reported. The exception message only names the spider and the
+    reason, so every trip of a spider for the same reason reads the same; the counts
+    are in the warning and the stats.
 
     The guard is sticky: a tripped run re-publishes the previous feed, which becomes
     the next run's baseline, so a genuine mass removal keeps tripping until enough of
     the held meetings have passed, or someone sets
     ``CITY_SCRAPERS_DIFF_GUARD_ENABLED = False`` (for example in the spider's
     ``custom_settings``) or tunes the thresholds. Meetings the source still lists as
-    cancelled are scraped as cancelled, so only removed meetings are held.
+    cancelled are scraped as cancelled, so only removed meetings are held. While a
+    spider scrapes zero meetings, the zero-meetings rule trips every run however old
+    the held meetings are. Once none of them are upcoming, those runs are held quietly
+    (see above), and the status badge stays failing.
 
     The previous feed is only injected on a quiet idle pass: the engine is idle and no
     request was scheduled and no item processed since the previous ``spider_idle``
@@ -124,6 +168,8 @@ class DiffPipeline:
             "CITY_SCRAPERS_DIFF_GUARD_MIN_PREVIOUS", DEFAULT_GUARD_MIN_PREVIOUS
         )
         self.guard_tripped = False
+        self.errors_before_guard = False
+        self.error_counter = _SpiderErrorCounter(getattr(crawler, "spider", None))
         self.scraped_count = 0
         self.scraped_upcoming_count = 0
         self.activity_count = 0
@@ -164,7 +210,14 @@ class DiffPipeline:
             crawler.signals.connect(pipeline.record_activity, signal=signal)
         crawler.signals.connect(pipeline.record_scraped, signal=signals.item_scraped)
         crawler.signals.connect(pipeline.spider_idle, signal=signals.spider_idle)
+        logging.root.addHandler(pipeline.error_counter)
+        crawler.signals.connect(
+            pipeline.remove_error_counter, signal=signals.spider_closed
+        )
         return pipeline
+
+    def remove_error_counter(self):
+        logging.root.removeHandler(self.error_counter)
 
     def record_activity(self):
         """Counts scheduled requests and processed items, so spider_idle can tell
@@ -250,17 +303,36 @@ class DiffPipeline:
         self.crawler.signals.disconnect(
             self.record_scraped, signal=signals.item_scraped
         )
+        # Read before the check, so nothing the guard logs itself counts
+        self.errors_before_guard = self.crawl_logged_errors()
         try:
             self.check_guard(spider)
-        except Exception:
-            logger.exception("Diff guard check failed for %s", spider.name)
+        except Exception as exc:
+            # A warning, not an error: the spider_error below is the one report
+            logger.warning("Diff guard check failed for %s", spider.name, exc_info=True)
             if not self.guard_tripped:
-                self.trip_guard(spider, "the guard check raised an exception")
+                self.trip_guard(spider, REASON_CHECK_FAILED, cause=exc)
         scraper = self.crawler.engine.scraper
         self.crawler.signals.disconnect(self.spider_idle, signal=signals.spider_idle)
         for item in spider._previous_results:
             _process_previous_item(scraper, item, spider)
         raise DontCloseSpider
+
+    def crawl_logged_errors(self) -> bool:
+        """True if this spider's crawl so far logged an error or raised a spider
+        exception. Error reporting already saw those."""
+        try:
+            stats = self.crawler.stats.get_stats()
+            return bool(
+                self.error_counter.count
+                or any(
+                    key.startswith("spider_exceptions/") and value
+                    for key, value in stats.items()
+                )
+            )
+        except Exception:
+            logger.warning("Could not read crawl error stats", exc_info=True)
+            return False
 
     def check_guard(self, spider: Spider):
         """Trips the guard if this run's scraped meetings look like a broken scrape
@@ -269,21 +341,38 @@ class DiffPipeline:
             return
         now_str = _now_str()
         previous = spider._previous_results
-        previous_upcoming = sum(
-            1
-            for item in previous
-            if _is_upcoming(item, now_str) and item.get("status") != CANCELLED
-        )
-        scraped = self.scraped_count
-        scraped_upcoming = self.scraped_upcoming_count
+        upcoming_statuses = [
+            item.get("status") for item in previous if _is_upcoming(item, now_str)
+        ]
+        counts = {
+            "scraped": self.scraped_count,
+            "scraped_upcoming": self.scraped_upcoming_count,
+            "previous": len(previous),
+            "previous_upcoming": sum(
+                1 for status in upcoming_statuses if status != CANCELLED
+            ),
+            "previous_upcoming_cancelled": sum(
+                1 for status in upcoming_statuses if status == CANCELLED
+            ),
+        }
+        self.set_stats({f"diff_guard/{key}": value for key, value in counts.items()})
 
-        if scraped == 0 and len(previous) > 0:
-            reason = "scraped zero meetings"
-        elif scraped_upcoming == 0 and previous_upcoming > 0:
-            reason = "scraped zero upcoming meetings"
+        if counts["scraped"] == 0 and counts["previous"] > 0:
+            if (
+                counts["previous_upcoming"] == 0
+                and counts["previous_upcoming_cancelled"]
+            ):
+                # Usually an outage that started before the guard existed, whose
+                # upcoming meetings the old diff already published as cancelled
+                reason = REASON_ZERO_MEETINGS_CANCELLED
+            else:
+                reason = REASON_ZERO_MEETINGS
+        elif counts["scraped_upcoming"] == 0 and counts["previous_upcoming"] > 0:
+            reason = REASON_ZERO_UPCOMING
         elif (
-            previous_upcoming >= self.guard_min_previous
-            and scraped_upcoming < self.guard_min_ratio * previous_upcoming
+            counts["previous_upcoming"] >= self.guard_min_previous
+            and counts["scraped_upcoming"]
+            < self.guard_min_ratio * counts["previous_upcoming"]
         ):
             reason = (
                 f"scraped upcoming meetings fell below {self.guard_min_ratio:.0%} "
@@ -291,31 +380,65 @@ class DiffPipeline:
             )
         else:
             return
-        self.trip_guard(
-            spider,
-            reason,
-            f"scraped={scraped}, scraped_upcoming={scraped_upcoming}, "
-            f"previous={len(previous)}, previous_upcoming={previous_upcoming}",
-        )
+        self.trip_guard(spider, reason, counts)
 
-    def trip_guard(self, spider: Spider, reason: str, counts: Optional[str] = None):
-        """Keeps the previous feed for this run, logs an error and sends spider_error.
-        Never raises."""
+    def trip_guard(
+        self,
+        spider: Spider,
+        reason: str,
+        counts: Optional[Mapping[str, int]] = None,
+        cause: Optional[BaseException] = None,
+    ):
+        """Keeps the previous feed for this run, logs a warning with the counts, sets
+        stats and, unless there's nothing new to report, sends spider_error once.
+        Never raises.
+
+        :param spider: Spider being scraped
+        :param reason: Why the guard tripped, without counts
+        :param counts: The scraped and previous counts check_guard compared
+        :param cause: The exception, if the check itself failed
+        """
         self.guard_tripped = True
+        stats = {"diff_guard/tripped": 1, "diff_guard/reason": reason}
+        quiet_reasons = []
+        # A failed check is a bug, so it's always reported
+        if cause is None:
+            if (
+                counts is not None
+                and counts.get("previous_upcoming") == 0
+                and counts.get("previous_upcoming_cancelled") == 0
+            ):
+                stats["diff_guard/held_without_upcoming"] = 1
+                quiet_reasons.append("the previous feed has no upcoming meetings")
+            if self.errors_before_guard:
+                stats["diff_guard/held_after_error"] = 1
+                quiet_reasons.append("the crawl already logged an error")
+        if not quiet_reasons:
+            stats["diff_guard/reported"] = 1
+        self.set_stats(stats)
+
         message = f"Diff guard tripped for {spider.name}: {reason}"
+        details = message
         if counts:
-            message += f" ({counts})"
-        message += ". Previous meetings are re-emitted unchanged instead of cancelled."
-        logger.error(message)
+            details += " ({})".format(
+                ", ".join(f"{key}={value}" for key, value in counts.items())
+            )
+        details += ". Previous meetings are re-emitted unchanged instead of cancelled."
+        if quiet_reasons:
+            details += " Not sending spider_error: {}.".format(
+                " and ".join(quiet_reasons)
+            )
+        logger.warning(details)
+        if quiet_reasons:
+            return
         try:
-            self.crawler.stats.set_value("diff_guard/tripped", 1)
-        except Exception:
-            logger.exception("Could not set diff guard stat for %s", spider.name)
-        try:
-            try:
-                raise DiffGuardTripped(message)
-            except DiffGuardTripped:
-                failure = Failure()
+            exc = DiffGuardTripped(message)
+            if cause is not None:
+                exc.__cause__ = cause
+                exc.__suppress_context__ = True
+            # Not raised, so it has no traceback of its own and error reporting groups
+            # it by type and message: one issue per spider and reason
+            failure = Failure(exc)
             # send_catch_log logs receiver exceptions instead of raising them
             self.crawler.signals.send_catch_log(
                 signal=signals.spider_error,
@@ -325,6 +448,14 @@ class DiffPipeline:
             )
         except Exception:
             logger.exception("Could not report diff guard error for %s", spider.name)
+
+    def set_stats(self, values: Mapping):
+        """Sets crawler stats. Never raises."""
+        try:
+            for key, value in values.items():
+                self.crawler.stats.set_value(key, value)
+        except Exception:
+            logger.warning("Could not set diff guard stats", exc_info=True)
 
     def load_previous_results(self) -> List[Mapping]:
         """Method that must be implemented for loading previously-scraped results
