@@ -18,11 +18,33 @@ from city_scrapers_core.constants import CANCELLED, TENTATIVE
 from city_scrapers_core.extensions.status import FAILING, RUNNING, StatusExtension
 from city_scrapers_core.items import Meeting
 from city_scrapers_core.pipelines import DiffPipeline
-from city_scrapers_core.pipelines.diff import DiffGuardTripped
+from city_scrapers_core.pipelines.diff import DiffGuardTripped, _SpiderErrorCounter
 
 NOW = "2026-10-14 14:51:00"
 SPIDER_NAME = "test_spider"
 FILES = Path(__file__).parent / "files"
+
+
+@pytest.fixture(autouse=True)
+def remove_error_counters():
+    """Pipelines remove their log handler on spider_closed, which most tests don't
+    send"""
+    yield
+    for handler in list(logging.root.handlers):
+        if isinstance(handler, _SpiderErrorCounter):
+            logging.root.removeHandler(handler)
+
+
+def log_spider_error(pipeline):
+    pipeline.crawler.spider.logger.error("Error downloading <GET https://example.com>")
+
+
+def log_spider_critical(pipeline):
+    pipeline.crawler.spider.logger.critical("Unhandled error")
+
+
+def raise_spider_exception(pipeline):
+    pipeline.crawler.stats.set_value("spider_exceptions/NationalCityError", 1)
 
 
 class InMemoryDiffPipeline(DiffPipeline):
@@ -118,6 +140,7 @@ PAST = [
     previous_item("p1", "2026-09-17T17:30:00-07:00"),
     previous_item("p2", "2026-08-20T17:30:00-07:00", status=CANCELLED),
 ]
+CARRIED = [{**u, "status": CANCELLED} for u in UPCOMING]
 
 
 def make_pipeline(previous_feed, settings=None):
@@ -160,22 +183,229 @@ def previous_outputs(outputs):
     return {o["_id"]: o for o in outputs if isinstance(o, dict) and "_id" in o}
 
 
+GUARD_LOGGER = "city_scrapers_core.pipelines.diff"
+
+
+def guard_stats(pipeline):
+    return {
+        key: value
+        for key, value in pipeline.crawler.stats.get_stats().items()
+        if key.startswith("diff_guard/")
+    }
+
+
 @freeze_time(NOW)
 def test_zero_scraped_reemits_previous_feed_unchanged(caplog):
     previous_feed = UPCOMING + PAST
-    with caplog.at_level(logging.ERROR, logger="city_scrapers_core.pipelines.diff"):
+    with caplog.at_level(logging.DEBUG, logger=GUARD_LOGGER):
         outputs, pipeline, errors = run_pipeline(previous_feed, [])
 
     # Every previous item, upcoming and past, comes back exactly as it was
     assert outputs == previous_feed
     assert pipeline.guard_tripped
-    assert pipeline.crawler.stats.get_value("diff_guard/tripped") == 1
+    assert guard_stats(pipeline) == {
+        "diff_guard/scraped": 0,
+        "diff_guard/scraped_upcoming": 0,
+        "diff_guard/previous": 6,
+        "diff_guard/previous_upcoming": 4,
+        "diff_guard/previous_upcoming_cancelled": 0,
+        "diff_guard/tripped": 1,
+        "diff_guard/reason": "scraped zero meetings",
+        "diff_guard/reported": 1,
+    }
     assert len(errors) == 1
     assert isinstance(errors[0].value, DiffGuardTripped)
-    [record] = [r for r in caplog.records if r.levelno == logging.ERROR]
-    assert SPIDER_NAME in record.getMessage()
-    assert "scraped zero meetings" in record.getMessage()
-    assert "previous_upcoming=4" in record.getMessage()
+    # The counts are in the warning, not in the exception
+    [record] = [r for r in caplog.records if r.name == GUARD_LOGGER]
+    assert record.levelno == logging.WARNING
+    assert record.getMessage().startswith(
+        f"Diff guard tripped for {SPIDER_NAME}: scraped zero meetings (scraped=0, "
+        "scraped_upcoming=0, previous=6, previous_upcoming=4, "
+        "previous_upcoming_cancelled=0)."
+    )
+
+
+@freeze_time(NOW)
+def test_trip_sends_spider_error_once_and_logs_no_error(caplog):
+    with caplog.at_level(logging.DEBUG):
+        _, pipeline, errors = run_pipeline(UPCOMING + PAST, [])
+    assert pipeline.guard_tripped
+    assert len(errors) == 1
+    # An error-level log line would be a second report through Sentry's logging
+    # integration
+    assert [r for r in caplog.records if r.levelno >= logging.ERROR] == []
+    # Built without raising, so error reporting groups it by type and message
+    assert errors[0].value.__traceback__ is None
+
+
+@freeze_time(NOW)
+@pytest.mark.parametrize(
+    "first,second,reason",
+    [
+        ((UPCOMING + PAST, []), (UPCOMING[:2], []), "scraped zero meetings"),
+        (
+            (UPCOMING + PAST, [meeting("p1", datetime(2026, 9, 17, 17, 30))]),
+            (UPCOMING[:1], [meeting("p9", datetime(2026, 9, 1))] * 2),
+            "scraped zero upcoming meetings",
+        ),
+        (
+            (UPCOMING, [meeting("u1", datetime(2026, 10, 15, 17, 30))]),
+            (
+                UPCOMING + [previous_item("u5", "2027-03-18T17:30:00-07:00")],
+                [meeting("u2", datetime(2026, 11, 19, 17, 30))] * 2,
+            ),
+            "scraped upcoming meetings fell below 50% of the previous feed",
+        ),
+    ],
+)
+def test_trips_with_different_counts_send_the_same_message(first, second, reason):
+    messages = []
+    counts = []
+    for previous_feed, scraped in (first, second):
+        _, pipeline, errors = run_pipeline(previous_feed, scraped)
+        assert len(errors) == 1
+        messages.append(str(errors[0].value))
+        counts.append(guard_stats(pipeline))
+    assert counts[0] != counts[1]
+    assert messages == [f"Diff guard tripped for {SPIDER_NAME}: {reason}"] * 2
+
+
+@freeze_time(NOW)
+def test_zero_scraped_with_past_only_feed_holds_quietly(caplog):
+    with caplog.at_level(logging.DEBUG, logger=GUARD_LOGGER):
+        outputs, pipeline, errors = run_pipeline(PAST, [])
+    # Held exactly as before
+    assert pipeline.guard_tripped
+    assert outputs == PAST
+    assert errors == []
+    stats = guard_stats(pipeline)
+    assert stats["diff_guard/tripped"] == 1
+    assert stats["diff_guard/held_without_upcoming"] == 1
+    assert stats["diff_guard/previous_upcoming"] == 0
+    assert stats["diff_guard/previous_upcoming_cancelled"] == 0
+    assert "diff_guard/reported" not in stats
+    [record] = [r for r in caplog.records if r.name == GUARD_LOGGER]
+    assert record.levelno == logging.WARNING
+    assert "the previous feed has no upcoming meetings" in record.getMessage()
+
+
+@freeze_time(NOW)
+@pytest.mark.parametrize("carried", [CARRIED, CARRIED[:1]], ids=["four", "one"])
+def test_zero_scraped_with_only_cancelled_upcoming_still_reports(carried, caplog):
+    """daltx_city_council and losca_Board_of_ed: an outage that began before the
+    guard, when the old diff published every upcoming meeting as cancelled. Nothing
+    counts as previous upcoming, but the outage is ongoing and must be reported."""
+    previous_feed = carried + PAST
+    with caplog.at_level(logging.DEBUG, logger=GUARD_LOGGER):
+        outputs, pipeline, errors = run_pipeline(previous_feed, [])
+    assert pipeline.guard_tripped
+    assert outputs == previous_feed
+    assert len(errors) == 1
+    # Fixed text, whatever the number of cancelled meetings
+    assert str(errors[0].value) == (
+        f"Diff guard tripped for {SPIDER_NAME}: scraped zero meetings; upcoming "
+        "meetings in the previous feed are already marked cancelled"
+    )
+    stats = guard_stats(pipeline)
+    assert stats["diff_guard/previous_upcoming"] == 0
+    assert stats["diff_guard/previous_upcoming_cancelled"] == len(carried)
+    assert stats["diff_guard/reported"] == 1
+    assert "diff_guard/held_without_upcoming" not in stats
+    [record] = [r for r in caplog.records if r.name == GUARD_LOGGER]
+    assert record.levelno == logging.WARNING
+    assert f"previous_upcoming_cancelled={len(carried)}" in record.getMessage()
+
+
+@freeze_time(NOW)
+def test_held_past_only_feed_stays_quiet_on_later_runs():
+    """A held feed of past meetings is re-emitted and trips again on every run that
+    scrapes nothing; none of those runs sends spider_error"""
+    previous_feed = PAST
+    for _ in range(3):
+        outputs, pipeline, errors = run_pipeline(previous_feed, [])
+        assert pipeline.guard_tripped
+        assert errors == []
+        assert outputs == previous_feed
+        previous_feed = outputs
+
+
+@freeze_time(NOW)
+@pytest.mark.parametrize(
+    "log_error", [log_spider_error, log_spider_critical, raise_spider_exception]
+)
+@pytest.mark.parametrize(
+    "previous_feed,scraped",
+    [
+        (UPCOMING + PAST, []),
+        (UPCOMING + PAST, [meeting("u1", datetime(2026, 10, 15, 17, 30))]),
+    ],
+    ids=["zero_meetings", "sharp_drop"],
+)
+def test_run_that_already_logged_an_error_holds_quietly(
+    previous_feed, scraped, log_error
+):
+    pipeline, outputs, errors = make_pipeline(previous_feed)
+    for item in scraped:
+        process(pipeline, item, pipeline.crawler.spider, outputs)
+    log_error(pipeline)
+    idle_until_injected(pipeline)
+    assert pipeline.guard_tripped
+    assert errors == []
+    stats = guard_stats(pipeline)
+    assert stats["diff_guard/held_after_error"] == 1
+    assert "diff_guard/reported" not in stats
+    # Previous meetings not scraped this run are still held, none cancelled
+    scraped_ids = {f"ocd-event/{item['id'].split('/')[1]}" for item in scraped}
+    assert previous_outputs(outputs) == {
+        p["_id"]: p for p in previous_feed if p["_id"] not in scraped_ids
+    }
+
+
+@freeze_time(NOW)
+def test_warnings_logged_before_the_check_do_not_count_as_errors():
+    pipeline, _, errors = make_pipeline(UPCOMING)
+    pipeline.crawler.spider.logger.warning("Retrying request")
+    idle_until_injected(pipeline)
+    assert len(errors) == 1
+
+
+@freeze_time(NOW)
+def test_errors_from_other_spiders_do_not_count():
+    """Scrapy's log_count stats count every crawler's records in the process, so
+    under `scrapy runall` another spider's error would hide this spider's report.
+    Only records tagged with this spider count."""
+    pipeline, _, errors = make_pipeline(UPCOMING)
+    Spider(name="other_spider").logger.error("Error downloading another page")
+    logging.getLogger("scrapy.core.engine").error("Error with no spider tagged")
+    pipeline.crawler.stats.inc_value("log_count/ERROR", 2)
+    idle_until_injected(pipeline)
+    assert len(errors) == 1
+    assert "diff_guard/held_after_error" not in guard_stats(pipeline)
+
+
+@freeze_time(NOW)
+def test_error_counter_is_removed_when_the_spider_closes():
+    pipeline, _, _ = make_pipeline(UPCOMING)
+    assert pipeline.error_counter in logging.root.handlers
+    pipeline.crawler.signals.send_catch_log(signal=signals.spider_closed)
+    assert pipeline.error_counter not in logging.root.handlers
+
+
+@freeze_time(NOW)
+def test_errors_logged_while_the_feed_is_held_are_not_counted():
+    """The error snapshot is taken before the check, so errors logged afterwards (for
+    example by a later pipeline on a re-emitted item) don't change this run's report"""
+    pipeline, _, errors = make_pipeline(UPCOMING)
+
+    def log_error_on_trip(failure):
+        log_spider_error(pipeline)
+
+    pipeline.crawler.signals.connect(
+        log_error_on_trip, signal=signals.spider_error, weak=False
+    )
+    idle_until_injected(pipeline)
+    assert len(errors) == 1
+    assert "diff_guard/held_after_error" not in guard_stats(pipeline)
 
 
 @freeze_time(NOW)
@@ -203,9 +433,6 @@ def test_zero_upcoming_trips_below_min_previous():
     assert len(errors) == 1
     assert "scraped zero upcoming meetings" in str(errors[0].value)
     assert previous_outputs(outputs) == {p["_id"]: p for p in UPCOMING[:1] + PAST[1:]}
-
-
-CARRIED = [{**u, "status": CANCELLED} for u in UPCOMING]
 
 
 @freeze_time(NOW)
@@ -249,7 +476,7 @@ def test_sharp_drop_reemits_missing_meetings_unchanged():
     assert pipeline.guard_tripped
     assert len(errors) == 1
     assert "fell below 50%" in str(errors[0].value)
-    assert "scraped_upcoming=1" in str(errors[0].value)
+    assert pipeline.crawler.stats.get_value("diff_guard/scraped_upcoming") == 1
     scraped_out = [o for o in outputs if isinstance(o, Meeting)]
     assert [o["_id"] for o in scraped_out] == ["ocd-event/u1", "ocd-event/p1"]
     # Items scraped this run aren't duplicated; the rest pass through unchanged
@@ -306,6 +533,7 @@ def test_healthy_run_cancels_single_missing_meeting():
     assert not pipeline.guard_tripped
     assert errors == []
     assert pipeline.crawler.stats.get_value("diff_guard/tripped") is None
+    assert pipeline.crawler.stats.get_value("diff_guard/previous_upcoming") == 4
     # _id merged onto scraped items that were in the previous feed
     scraped_out = [o for o in outputs if isinstance(o, Meeting)]
     assert [o.get("_id") for o in scraped_out] == [
@@ -385,18 +613,41 @@ def test_guard_can_be_disabled():
 
 
 @freeze_time(NOW)
-def test_guard_check_failure_fails_safe(caplog, monkeypatch):
+@pytest.mark.parametrize("logged_error", [False, True])
+@pytest.mark.parametrize("previous_feed", [UPCOMING + PAST, PAST], ids=["up", "past"])
+def test_guard_check_failure_fails_safe(
+    caplog, monkeypatch, previous_feed, logged_error
+):
     def broken_check(self, spider):
         raise RuntimeError("boom")
 
     monkeypatch.setattr(InMemoryDiffPipeline, "check_guard", broken_check)
+    pipeline, outputs, errors = make_pipeline(previous_feed)
+    if logged_error:
+        log_spider_error(pipeline)
     scraped = [meeting("u1", datetime(2026, 10, 15, 17, 30))]
-    outputs, pipeline, errors = run_pipeline(UPCOMING + PAST, scraped)
+    with caplog.at_level(logging.DEBUG, logger=GUARD_LOGGER):
+        for item in scraped:
+            process(pipeline, item, pipeline.crawler.spider, outputs)
+        idle_until_injected(pipeline)
     assert "Diff guard check failed" in caplog.text
     assert pipeline.guard_tripped
+    # A failed check is a bug: reported even with nothing upcoming or an earlier error
     assert len(errors) == 1
-    assert "guard check raised an exception" in str(errors[0].value)
-    assert previous_outputs(outputs) == {p["_id"]: p for p in UPCOMING[1:] + PAST}
+    assert str(errors[0].value) == (
+        f"Diff guard tripped for {SPIDER_NAME}: the guard check raised an exception"
+    )
+    # The bug's traceback goes with the one report
+    assert isinstance(errors[0].value.__cause__, RuntimeError)
+    # The guard itself logs no error, only the one report
+    assert [
+        r
+        for r in caplog.records
+        if r.name == GUARD_LOGGER and r.levelno >= logging.ERROR
+    ] == []
+    assert previous_outputs(outputs) == {
+        p["_id"]: p for p in previous_feed if p["_id"] != "ocd-event/u1"
+    }
 
 
 class BrokenStats:
@@ -411,7 +662,7 @@ def test_stats_failure_still_sends_spider_error(caplog):
     idle_until_injected(pipeline)
     assert pipeline.guard_tripped
     assert outputs == UPCOMING
-    assert "Could not set diff guard stat" in caplog.text
+    assert "Could not set diff guard stats" in caplog.text
     assert len(errors) == 1
     assert isinstance(errors[0].value, DiffGuardTripped)
 
@@ -515,6 +766,28 @@ def test_tripped_guard_marks_status_failing():
     assert RUNNING not in status_ext.statuses
 
 
+@freeze_time(NOW)
+@pytest.mark.parametrize(
+    "previous_feed,log_error",
+    [(PAST, None), (UPCOMING, log_spider_error)],
+    ids=["nothing_upcoming", "already_logged_error"],
+)
+def test_quiet_hold_still_marks_status_failing(previous_feed, log_error):
+    crawler = FakeCrawler(previous_feed)
+    status_ext = RecordingStatusExtension.from_crawler(crawler)
+    pipeline = InMemoryDiffPipeline.from_crawler(crawler)
+    outputs = []
+    crawler.engine.scraper = FakeScraper(pipeline, outputs)
+    if log_error:
+        log_error(pipeline)
+    idle_until_injected(pipeline)
+    assert pipeline.guard_tripped
+    assert crawler.stats.get_value("diff_guard/reported") is None
+    crawler.stats.set_value("item_scraped_count", len(outputs))
+    crawler.signals.send_catch_log(signal=signals.spider_closed)
+    assert status_ext.statuses == [FAILING]
+
+
 def load_incident_feed():
     path = FILES / "colgo_hood_river_urban_renewal_advisory_2026101406.json"
     return [json.loads(line) for line in path.read_text().splitlines() if line.strip()]
@@ -552,7 +825,7 @@ def test_incident_replay_keeps_meetings_tentative():
     assert pipeline.guard_tripped
     assert len(errors) == 1
     # Oct 15 was already cancelled in the previous feed, so 2 of 3 count
-    assert "previous_upcoming=2" in str(errors[0].value)
+    assert pipeline.crawler.stats.get_value("diff_guard/previous_upcoming") == 2
     # The whole previous feed is re-published as it was
     assert outputs == previous_feed
     statuses = {o["start_time"][:10]: o["status"] for o in outputs}
