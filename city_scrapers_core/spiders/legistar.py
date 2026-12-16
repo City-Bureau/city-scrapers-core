@@ -45,7 +45,9 @@ class LegistarSpider(CityScrapersSpider):
 
         secrets = self._parse_secrets(response)
         current_year = datetime.now().year
-        for year in range(self.since_year, current_year + 1):
+        # The year list stops at the current year; "Next Year" is its own option
+        years = [*range(self.since_year, current_year + 1), "Next Year"]
+        for year in years:
             yield scrapy.Request(
                 response.url,
                 method="POST",

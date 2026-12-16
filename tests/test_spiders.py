@@ -1,6 +1,10 @@
+import json
 from datetime import datetime, timedelta
+from urllib.parse import parse_qs
 
 import pytest
+from freezegun import freeze_time
+from scrapy.http import HtmlResponse
 from scrapy.utils.test import get_crawler
 
 from city_scrapers_core.constants import CANCELLED, PASSED, TENTATIVE
@@ -132,6 +136,28 @@ def test_legistar_spider_browser_user_agent():
     assert get_crawler(RobotsLegistarSpider).settings["ROBOTSTXT_OBEY"] is False
     assert agent(OwnAgentLegistarSpider) == "Own Agent"
     assert agent(PlainSpider) == "City Scrapers"
+
+
+@freeze_time("2026-12-16")
+def test_legistar_parse_requests_each_year_and_next_year():
+    url = "https://cityscrapers.legistar.com/Calendar.aspx"
+    response = HtmlResponse(
+        url=url,
+        body=b'<input name="__VIEWSTATE" value="state">',
+        encoding="utf-8",
+    )
+    spider = LegistarSpider(name="city_scrapers", start_urls=[url])
+
+    values = [
+        json.loads(
+            parse_qs(request.body.decode())[
+                "ctl00_ContentPlaceHolder1_lstYears_ClientState"
+            ][0]
+        )["value"]
+        for request in spider.parse(response)
+    ]
+
+    assert values == ["2025", "2026", "Next Year"]
 
 
 def test_legistar_start():
