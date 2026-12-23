@@ -1,0 +1,90 @@
+# Runs on `pull_request` with read-only permissions and no secrets. It runs
+# the spiders a pull request changes against the live agency sites and
+# renders their output as a static HTML preview, so QA can check the
+# meetings before the scraper reaches staging.
+#
+# The preview is uploaded as the `spider-preview` artifact and summarized on
+# the run's summary page. Publishing it at a public link and posting that
+# link to Airtable are separate steps, not part of this workflow yet.
+
+name: Preview spiders (reusable)
+
+on:
+  workflow_call:
+    inputs:
+      core-ref:
+        required: false
+        type: string
+        default: "main"
+      python-version:
+        required: false
+        type: string
+        default: "3.12"
+      crawl-timeout:
+        description: "Seconds each spider may run before it is stopped"
+        required: false
+        type: string
+        default: "600"
+
+jobs:
+  preview:
+    permissions:
+      contents: read
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      PIPENV_VENV_IN_PROJECT: true
+      PREVIEW_CRAWL_TIMEOUT: ${{ inputs.crawl-timeout }}
+    steps:
+      - name: Check out consumer repo
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Check out city-scrapers-core
+        uses: actions/checkout@v4
+        with:
+          repository: City-Bureau/city-scrapers-core
+          ref: ${{ inputs.core-ref }}
+          path: .city-scrapers-core
+
+      - uses: tj-actions/changed-files@v45
+        id: changed
+        with:
+          files: city_scrapers/spiders/**.py
+
+      - name: Set up Python
+        if: steps.changed.outputs.any_changed == 'true'
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ inputs.python-version }}
+
+      - name: Find changed spiders
+        if: steps.changed.outputs.any_changed == 'true'
+        env:
+          CHANGED_FILES: ${{ steps.changed.outputs.all_changed_files }}
+        run: |
+          python .city-scrapers-core/.github/scripts/spiders_to_json.py \
+            preview/spiders.json
+
+      - name: Install dependencies
+        if: steps.changed.outputs.any_changed == 'true'
+        run: |
+          python -m pip install --upgrade pip
+          pip install pipenv
+          pipenv sync
+
+      - name: Run spiders and render preview
+        if: steps.changed.outputs.any_changed == 'true'
+        run: |
+          pipenv run python .city-scrapers-core/.github/scripts/preview_spiders.py \
+            run preview/spiders.json preview/site
+          cat preview/site/summary.md >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload preview
+        if: steps.changed.outputs.any_changed == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: spider-preview
+          path: preview/site/
+          retention-days: 14
