@@ -87,11 +87,11 @@ def test_render_escapes_and_writes_pages(tmp_path):
     out = tmp_path / "preview"
     results = preview.render(out, [crawl], now=NOW)
     assert results[0][0] == "test_spider"
-    page = (out / "test_spider.html").read_text()
+    page = (out / "spiders" / "test_spider.html").read_text()
     assert "<script>alert(1)</script>" not in page
     assert "&lt;script&gt;" in page
     assert "javascript:" not in page
-    assert 'href="test_spider.html"' in (out / "index.html").read_text()
+    assert 'href="spiders/test_spider.html"' in (out / "index.html").read_text()
     assert "| `test_spider` | 1 | 1 | None |" in (out / "summary.md").read_text()
 
 
@@ -101,9 +101,62 @@ def test_render_skips_bad_file_names(tmp_path):
     assert preview.render(tmp_path / "out", [bad], now=NOW) == []
 
 
-def test_render_flags_crawl_error(tmp_path):
+def test_render_flags_crawl_errors_from_meta(tmp_path):
     crawl = tmp_path / "test_spider.json"
-    crawl.write_text("[]")
-    (tmp_path / "test_spider.error").write_text("1")
+    crawl.write_text(json.dumps([meeting()]))
+    meta = {"timezone": None, "errors": ["The crawl logged 2 error(s)"]}
+    (tmp_path / "test_spider.meta.json").write_text(json.dumps(meta))
     results = preview.render(tmp_path / "out", [crawl], now=NOW)
-    assert results[0][1]["flags"][0] == "The spider stopped with an error"
+    summary = results[0][1]
+    assert summary["flags"] == ["The crawl logged 2 error(s)"]
+    assert summary["total"] == 1
+
+
+def test_render_flags_unreadable_output(tmp_path):
+    crawl = tmp_path / "test_spider.json"
+    crawl.write_text("[{not json")
+    results = preview.render(tmp_path / "out", [crawl], now=NOW)
+    assert results[0][1]["flags"][0] == "The crawl output could not be read"
+
+
+def test_crawl_errors_reads_scrapy_stats():
+    healthy = "'finish_reason': 'finished',\n 'item_scraped_count': 3,"
+    assert preview.crawl_errors(0, healthy) == []
+    timed_out = "'finish_reason': 'closespider_timeout',\n 'log_count/ERROR': 1,"
+    errors = preview.crawl_errors(0, timed_out)
+    assert "The crawl did not finish normally (closespider_timeout)" in errors
+    assert "The crawl logged 1 error(s)" in errors
+    assert preview.crawl_errors(1, "")[0].startswith("The spider stopped")
+
+
+def test_local_now_uses_spider_timezone():
+    chicago = preview.local_now("America/Chicago")
+    utc = preview.local_now("UTC")
+    assert chicago.tzinfo is None
+    assert 4 <= (utc - chicago).total_seconds() / 3600 <= 7
+
+
+def test_spider_named_index_does_not_overwrite_index(tmp_path):
+    crawl = tmp_path / "index.json"
+    crawl.write_text(json.dumps([meeting()]))
+    out = tmp_path / "out"
+    preview.render(out, [crawl], now=NOW)
+    assert "<h1>Scraper preview</h1>" in (out / "index.html").read_text()
+    assert "<h1>index</h1>" in (out / "spiders" / "index.html").read_text()
+
+
+def test_crawl_clears_stale_output(tmp_path, monkeypatch):
+    (tmp_path / "test_spider.json").write_text(json.dumps([meeting()]))
+    (tmp_path / "test_spider.meta.json").write_text('{"errors": ["old"]}')
+
+    class Result:
+        returncode = 1
+        stdout = ""
+        stderr = ""
+
+    monkeypatch.setattr(preview.subprocess, "run", lambda *a, **k: Result())
+    monkeypatch.setattr(preview, "spider_timezone", lambda name: None)
+    out_path = preview.crawl("test_spider", tmp_path)
+    assert json.loads(out_path.read_text()) == []
+    meta = json.loads((tmp_path / "test_spider.meta.json").read_text())
+    assert meta["errors"] == ["The spider stopped with an error (exit code 1)"]

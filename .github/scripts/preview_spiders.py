@@ -20,8 +20,9 @@ to `scrapy` as a list argument, never through a shell.
 
 Output:
     <output_dir>/index.html          one row per spider, linking to its page
-    <output_dir>/<spider>.html       the meetings and checks for one spider
+    <output_dir>/spiders/<spider>.html  the meetings and checks for one spider
     <output_dir>/<spider>.json       the raw crawl output (`run` only)
+    <output_dir>/<spider>.meta.json  the spider's timezone and crawl errors
     <output_dir>/summary.md          a Markdown table for the job summary
 """
 
@@ -54,9 +55,52 @@ def spider_names(spiders_json: Path) -> list[str]:
     return names
 
 
+def spider_timezone(name: str):
+    """Return the spider's `timezone` attribute, or None if it can't be loaded."""
+    try:
+        from scrapy.spiderloader import SpiderLoader
+        from scrapy.utils.project import get_project_settings
+
+        spider_cls = SpiderLoader.from_settings(get_project_settings()).load(name)
+        tz = getattr(spider_cls, "timezone", None)
+        return tz if isinstance(tz, str) else None
+    except Exception as e:  # noqa: B902
+        print(f"[WARN] could not read the timezone of {name}: {e}")
+        return None
+
+
+def crawl_errors(returncode: int, log: str) -> list[str]:
+    """Read a crawl's exit code and Scrapy stats log for signs of a bad crawl.
+
+    Scrapy can exit 0 after a callback error or a timeout, so the stats are
+    checked too.
+    """
+    errors = []
+    if returncode != 0:
+        errors.append(f"The spider stopped with an error (exit code {returncode})")
+    reasons = re.findall(r"'finish_reason': '([^']*)'", log)
+    if reasons and reasons[-1] != "finished":
+        errors.append(f"The crawl did not finish normally ({reasons[-1]})")
+    error_counts = re.findall(r"'log_count/ERROR': (\d+)", log)
+    if error_counts and int(error_counts[-1]) > 0:
+        errors.append(f"The crawl logged {error_counts[-1]} error(s)")
+    return errors
+
+
+def meta_path(output_dir: Path, name: str) -> Path:
+    return output_dir / f"{name}.meta.json"
+
+
 def crawl(name: str, output_dir: Path, timeout: int = DEFAULT_TIMEOUT) -> Path:
-    """Run one spider with `scrapy crawl`, writing a JSON array of meetings."""
+    """Run one spider with `scrapy crawl`, writing a JSON array of meetings.
+
+    Also writes `<name>.meta.json` with the spider's timezone and any crawl
+    errors, for `render`.
+    """
     out_path = output_dir / f"{name}.json"
+    # Clear what an earlier run left, so stale output is never shown as current.
+    for old in (out_path, meta_path(output_dir, name)):
+        old.unlink(missing_ok=True)
     cmd = [
         sys.executable,
         "-m",
@@ -71,33 +115,68 @@ def crawl(name: str, output_dir: Path, timeout: int = DEFAULT_TIMEOUT) -> Path:
         "LOG_LEVEL=INFO",
     ]
     print(f"[INFO] crawling {name}")
-    result = subprocess.run(cmd, check=False)
-    if result.returncode != 0:
-        print(f"[WARN] {name} exited with code {result.returncode}")
-        (output_dir / f"{name}.error").write_text(
-            str(result.returncode), encoding="utf-8"
-        )
+    result = subprocess.run(cmd, check=False, capture_output=True, text=True)
+    sys.stdout.write(result.stdout)
+    sys.stdout.write(result.stderr)
+    errors = crawl_errors(result.returncode, result.stdout + result.stderr)
+    for error in errors:
+        print(f"[WARN] {name}: {error}")
     if not out_path.exists():
         out_path.write_text("[]", encoding="utf-8")
+    meta = {"timezone": spider_timezone(name), "errors": errors}
+    meta_path(output_dir, name).write_text(json.dumps(meta), encoding="utf-8")
     return out_path
 
 
-def load_items(path: Path) -> list[dict]:
+def load_meta(path: Path) -> dict:
+    meta_file = path.with_suffix(".meta.json")
+    if not meta_file.exists():
+        return {}
+    try:
+        meta = json.loads(meta_file.read_text(encoding="utf-8"))
+    except json.JSONDecodeError:
+        return {}
+    return meta if isinstance(meta, dict) else {}
+
+
+def load_items(path: Path):
+    """Return (meetings, readable). Unreadable output renders as no meetings."""
     try:
         data = json.loads(path.read_text(encoding="utf-8") or "[]")
     except json.JSONDecodeError as e:
         print(f"[WARN] {path} is not valid JSON: {e}")
-        return []
-    return [item for item in data if isinstance(item, dict)]
+        return [], False
+    if not isinstance(data, list):
+        return [], False
+    return [item for item in data if isinstance(item, dict)], True
+
+
+def local_now(timezone, now: datetime = None) -> datetime:
+    """The current time as a naive datetime in the spider's timezone.
+
+    Meeting start times are naive local times, so they are compared with the
+    local time where the meetings happen, not the runner's clock.
+    """
+    if now is not None:
+        return now
+    if timezone:
+        try:
+            from zoneinfo import ZoneInfo
+
+            return datetime.now(ZoneInfo(timezone)).replace(tzinfo=None)
+        except Exception:  # noqa: B902
+            print(f"[WARN] unknown timezone {timezone!r}, using the runner's clock")
+    return datetime.now()
 
 
 def parse_dt(value):
     if not isinstance(value, str) or not value:
         return None
     try:
-        return datetime.fromisoformat(value)
+        parsed = datetime.fromisoformat(value)
     except ValueError:
         return None
+    return parsed.replace(tzinfo=None)
 
 
 def check_items(items: list[dict], now: datetime) -> dict:
@@ -223,7 +302,7 @@ def render_spider(name: str, items: list[dict], summary: dict, now: datetime) ->
         f"{esc(k)}: {v}" for k, v in sorted(summary["statuses"].items())
     )
     body = (
-        f'<p><a href="index.html">All spiders</a></p>'
+        f'<p><a href="../index.html">All spiders</a></p>'
         f"<h1>{esc(name)}</h1>"
         f'<p class="mut">Preview built {esc(now.strftime("%Y-%m-%d %H:%M"))} from '
         "this pull request's code. Nothing here has reached staging.</p>"
@@ -243,25 +322,32 @@ def render_spider(name: str, items: list[dict], summary: dict, now: datetime) ->
 
 def render(output_dir: Path, json_paths: list[Path], now: datetime = None) -> list:
     """Write one HTML page per spider, an index page and a Markdown summary."""
-    now = now or datetime.now()
     output_dir.mkdir(parents=True, exist_ok=True)
+    # Spider pages live in their own folder so no spider name can overwrite
+    # the index page.
+    pages_dir = output_dir / "spiders"
+    pages_dir.mkdir(exist_ok=True)
     results = []
     for path in json_paths:
         name = path.stem
         if not SPIDER_NAME_RE.match(name):
             print(f"[WARN] skipping file with invalid spider name: {path}")
             continue
-        items = load_items(path)
-        summary = check_items(items, now)
-        if path.with_suffix(".error").exists():
-            summary["flags"].insert(0, "The spider stopped with an error")
-        (output_dir / f"{name}.html").write_text(
-            render_spider(name, items, summary, now), encoding="utf-8"
+        meta = load_meta(path)
+        spider_now = local_now(meta.get("timezone"), now)
+        items, readable = load_items(path)
+        summary = check_items(items, spider_now)
+        errors = [e for e in meta.get("errors", []) if isinstance(e, str)]
+        if not readable:
+            errors.append("The crawl output could not be read")
+        summary["flags"] = errors + summary["flags"]
+        (pages_dir / f"{name}.html").write_text(
+            render_spider(name, items, summary, spider_now), encoding="utf-8"
         )
         results.append((name, summary))
 
     rows = "".join(
-        f'<tr><td><a href="{esc(name)}.html">{esc(name)}</a></td>'
+        f'<tr><td><a href="spiders/{esc(name)}.html">{esc(name)}</a></td>'
         f"<td>{s['total']}</td><td>{s['upcoming']}</td>"
         f"<td>{esc('; '.join(s['flags'])) or 'None'}</td></tr>"
         for name, s in results

@@ -11,9 +11,11 @@ Today the first time anyone sees what a new or changed scraper finds is on stagi
 3. It runs each spider with `scrapy crawl` against the live agency site, using the repo's base (development) settings, so nothing is written to staging or production feeds.
 4. `.github/scripts/preview_spiders.py` renders the output:
    - `index.html`: one row per spider with meetings found, upcoming meetings and checks.
-   - `<spider>.html`: every meeting with start, title, status, classification, location, links and source.
+   - `spiders/<spider>.html`: every meeting with start, title, status, classification, location, links and source.
    - `summary.md`: the same table, added to the run's summary page on GitHub.
 5. The pages are uploaded as the `spider-preview` artifact for 14 days.
+
+A crawl is flagged when Scrapy exits with an error, logs any errors, or stops for a reason other than finishing (such as the timeout), since Scrapy can exit cleanly in those cases. Meetings found before the problem are still shown. "Upcoming" is judged by the current time in the spider's own `timezone`, since meeting start times are local.
 
 The workflow runs with read-only permissions and no secrets, like the existing parse workflow. Spider names from the pull request are checked against `^[a-z0-9_]+$` and passed to `scrapy` as list arguments, never through a shell. Every value from crawl output is HTML-escaped, and only `http` and `https` links are rendered.
 
