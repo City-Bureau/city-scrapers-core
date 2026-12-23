@@ -1,6 +1,6 @@
 import importlib.util
 import json
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 
 SCRIPT = Path(__file__).parent.parent / ".github" / "scripts" / "preview_spiders.py"
@@ -160,3 +160,34 @@ def test_crawl_clears_stale_output(tmp_path, monkeypatch):
     assert json.loads(out_path.read_text()) == []
     meta = json.loads((tmp_path / "test_spider.meta.json").read_text())
     assert meta["errors"] == ["The spider stopped with an error (exit code 1)"]
+
+
+def test_class_timezone_uses_base_spider_default():
+    from city_scrapers_core.spiders import CityScrapersSpider
+
+    class NoTimezone(CityScrapersSpider):
+        name = "no_tz"
+
+    class WithTimezone(CityScrapersSpider):
+        name = "with_tz"
+        timezone = "America/Los_Angeles"
+
+    assert preview.class_timezone(NoTimezone) == "America/Chicago"
+    assert preview.class_timezone(WithTimezone) == "America/Los_Angeles"
+
+
+def test_render_judges_upcoming_in_spider_timezone(tmp_path):
+    # 18:00 UTC on Dec 23 is 12:00 in Chicago, so a 15:00 meeting that day
+    # is still upcoming there, though it is past on a UTC clock.
+    crawl = tmp_path / "test_spider.json"
+    crawl.write_text(json.dumps([meeting(start="2026-12-23T15:00:00")]))
+    (tmp_path / "test_spider.meta.json").write_text(
+        json.dumps({"timezone": "America/Chicago", "errors": []})
+    )
+    out = tmp_path / "out"
+    now = datetime(2026, 12, 23, 18, 0, tzinfo=timezone.utc)
+    results = preview.render(out, [crawl], now=now)
+    assert results[0][1]["upcoming"] == 1
+    assert results[0][1]["flags"] == []
+    page = (out / "spiders" / "test_spider.html").read_text()
+    assert '<tr class="past">' not in page

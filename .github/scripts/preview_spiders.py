@@ -37,6 +37,7 @@ from datetime import datetime
 from pathlib import Path
 
 SPIDER_NAME_RE = re.compile(r"^[a-z0-9_]{1,100}$")
+DEFAULT_SPIDER_TIMEZONE = "America/Chicago"
 DEFAULT_TIMEOUT = int(os.environ.get("PREVIEW_CRAWL_TIMEOUT", "600"))
 
 
@@ -62,11 +63,29 @@ def spider_timezone(name: str):
         from scrapy.utils.project import get_project_settings
 
         spider_cls = SpiderLoader.from_settings(get_project_settings()).load(name)
-        tz = getattr(spider_cls, "timezone", None)
-        return tz if isinstance(tz, str) else None
     except Exception as e:  # noqa: B902
-        print(f"[WARN] could not read the timezone of {name}: {e}")
+        print(f"[WARN] could not load {name} to read its timezone: {e}")
         return None
+    return class_timezone(spider_cls)
+
+
+def class_timezone(spider_cls):
+    """The timezone a spider runs in.
+
+    CityScrapersSpider sets America/Chicago on the instance when the class
+    has no `timezone`, so a class without one gets the same default here.
+    """
+    tz = getattr(spider_cls, "timezone", None)
+    if isinstance(tz, str) and tz:
+        return tz
+    try:
+        from city_scrapers_core.spiders import CityScrapersSpider
+
+        if issubclass(spider_cls, CityScrapersSpider):
+            return DEFAULT_SPIDER_TIMEZONE
+    except ImportError:
+        pass
+    return None
 
 
 def crawl_errors(returncode: int, log: str) -> list[str]:
@@ -156,17 +175,22 @@ def local_now(timezone, now: datetime = None) -> datetime:
 
     Meeting start times are naive local times, so they are compared with the
     local time where the meetings happen, not the runner's clock.
+    A naive `now` is taken as already local, as in tests. An aware `now` is
+    converted to the spider's timezone.
     """
-    if now is not None:
+    if now is not None and now.tzinfo is None:
         return now
     if timezone:
         try:
             from zoneinfo import ZoneInfo
 
-            return datetime.now(ZoneInfo(timezone)).replace(tzinfo=None)
+            zone = ZoneInfo(timezone)
+            current = now.astimezone(zone) if now else datetime.now(zone)
+            return current.replace(tzinfo=None)
         except Exception:  # noqa: B902
             print(f"[WARN] unknown timezone {timezone!r}, using the runner's clock")
-    return datetime.now()
+    current = now.astimezone() if now else datetime.now()
+    return current.replace(tzinfo=None)
 
 
 def parse_dt(value):
