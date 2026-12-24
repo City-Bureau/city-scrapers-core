@@ -160,6 +160,73 @@ def test_legistar_parse_requests_each_year_and_next_year():
     assert values == ["2025", "2026", "Next Year"]
 
 
+SORT_BUTTONS = '<input type="button" value=" "><input type="button" value=" ">'
+
+
+@pytest.mark.parametrize(
+    "calendar_header",
+    [
+        "ics",
+        '<img alt="">',
+        '<img alt="ics">',
+        '<img alt="Export to Calendar">',
+        f'<img alt="ics">{SORT_BUTTONS}',
+        f'<img alt="Export to Calendar">{SORT_BUTTONS}',
+    ],
+)
+def test_legistar_events_any_calendar_header(calendar_header):
+    class EventSpider(LegistarSpider):
+        def parse_legistar(self, events):
+            yield from events
+
+    url = "https://cityscrapers.legistar.com/Calendar.aspx"
+    response = HtmlResponse(
+        url=url,
+        body=f"""
+        <input name="__VIEWSTATE" value="state">
+        <table class="rgMasterTable">
+          <tr>
+            <th class="rgHeader">Name</th>
+            <th class="rgHeader">Meeting Date</th>
+            <th class="rgHeader">{calendar_header}</th>
+          </tr>
+          <tr class="rgRow">
+            <td><a href="DepartmentDetail.aspx?ID=1">City Council</a></td>
+            <td>10/7/2026</td>
+            <td><a href="View.ashx?M=IC&amp;ID=11"><img></a></td>
+          </tr>
+          <tr class="rgAltRow">
+            <td>Zoning Board</td>
+            <td>10/8/2026</td>
+            <td><a href="View.ashx?M=IC&amp;ID=12"><img></a></td>
+          </tr>
+        </table>
+        """,
+        encoding="utf-8",
+    )
+    spider = EventSpider(name="city_scrapers", start_urls=[url])
+    first, second, *_ = spider.parse(response)
+    base = "https://cityscrapers.legistar.com"
+
+    assert list(first.callback(response)) == [
+        {
+            "Name": {
+                "label": "City Council",
+                "url": f"{base}/DepartmentDetail.aspx?ID=1",
+            },
+            "Meeting Date": "10/7/2026",
+            "iCalendar": {"url": f"{base}/View.ashx?M=IC&ID=11"},
+        },
+        {
+            "Name": "Zoning Board",
+            "Meeting Date": "10/8/2026",
+            "iCalendar": {"url": f"{base}/View.ashx?M=IC&ID=12"},
+        },
+    ]
+    # Meetings already returned for one request aren't repeated for the next
+    assert list(second.callback(response)) == []
+
+
 def test_legistar_start():
     spider = LegistarSpider(name="city_scrapers")
     assert spider.legistar_start(
