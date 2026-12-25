@@ -8,6 +8,7 @@
 - `DiffPipeline` now injects the previous feed only on a quiet `spider_idle` pass (engine idle, nothing scheduled or scraped since the previous idle call), so requests another `spider_idle` receiver schedules are diffed first. This adds about 5 seconds to each crawl
 - `DiffPipeline` re-injects previous items with the `Scraper._process_spidermw_output` signature of newer Scrapy releases too. With Scrapy 2.19 it raised `TypeError` on idle and dropped the previous feed
 - `LegistarSpider` now sends a browser `User-Agent` (`BROWSER_USER_AGENT`), since Legistar answers 403 to requests that identify as a scraper. It overrides the project's `USER_AGENT`; a spider that sets `USER_AGENT` in its own `custom_settings` keeps it
+- `LegistarSpider` now recognizes iCalendar links whatever their column header says. Some calendar icon and sort button headers made it skip every meeting without an error
 
 ## [v0.10.0](https://github.com/City-Bureau/city-scrapers-core/releases/tag/v0.10.0)
 

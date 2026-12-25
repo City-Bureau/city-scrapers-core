@@ -163,7 +163,7 @@ class LegistarSpider(CityScrapersSpider):
                         elif "href" in link_el.attrib:
                             url = response.urljoin(link_el.attrib["href"])
                     if url:
-                        if header in ["", "ics"] and "View.ashx?M=IC" in url:
+                        if "View.ashx?M=IC" in url:
                             header = "iCalendar"
                             value = {"url": url}
                         else:
