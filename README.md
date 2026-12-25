@@ -18,3 +18,7 @@ pip install 'city-scrapers-core[aws]'
 pip install 'city-scrapers-core[azure]'
 pip install 'city-scrapers-core[gcs]'
 ```
+
+## Previewing spider output on pull requests
+
+The reusable [Preview spiders](.github/workflows/preview-spiders.yml) workflow runs the spiders a pull request changes and renders the meetings they find as a static HTML page, with simple checks (no meetings, no upcoming meetings, missing titles, start times or locations, duplicates, a spider that stops with an error). QA can review that page before the scraper reaches staging. See [docs/workflows/preview.md](docs/workflows/preview.md).
